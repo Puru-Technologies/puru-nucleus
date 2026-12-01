@@ -317,6 +317,7 @@ pub async fn init_auth_roles() -> Result<String, NucleusError> {
     let status_url = format!("{}/init1/status", base);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut existing_roles: i64 = 0;
+    let mut exited_polls = 0u32;
     loop {
         if let Ok(resp) = client.get(&status_url).send().await {
             if resp.status().is_success() {
@@ -326,11 +327,25 @@ pub async fn init_auth_roles() -> Result<String, NucleusError> {
                 break;
             }
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(NucleusError::Internal(format!(
-                "puru-auth did not become reachable on :{} — cannot initialize roles/root user",
-                AUTH_HTTP_PORT
-            )));
+        // Native: if auth's process is gone it will never answer — fail now
+        // (with its log) instead of after the full 3 minutes.
+        if crate::services::auth_process_exited() {
+            exited_polls += 1;
+        } else {
+            exited_polls = 0;
+        }
+        let exited = exited_polls >= 3;
+        if exited || std::time::Instant::now() >= deadline {
+            let why = if exited {
+                "puru-auth stopped (its process exited)".to_string()
+            } else {
+                format!("puru-auth did not become reachable on :{} within 3 minutes", AUTH_HTTP_PORT)
+            };
+            return Err(NucleusError::Internal(with_auth_log_tail(format!(
+                "{} — cannot initialize roles/root user",
+                why
+            ))
+            .await));
         }
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
@@ -363,6 +378,21 @@ pub async fn init_auth_roles() -> Result<String, NucleusError> {
     Ok(body)
 }
 
+/// Append the last lines of auth's log to a setup error, so the operator sees
+/// *why* auth isn't up (DB error, port in use, …) without hunting for the file.
+async fn with_auth_log_tail(msg: String) -> String {
+    let tail = crate::services::auth_log_tail(15).await;
+    if tail.trim().is_empty() {
+        return msg;
+    }
+    // Stack-trace lines can be very long; keep the error readable.
+    let lines: Vec<String> = tail
+        .lines()
+        .map(|l| if l.chars().count() > 300 { format!("{}…", l.chars().take(300).collect::<String>()) } else { l.to_string() })
+        .collect();
+    format!("{}\n\nLast lines of the auth log:\n{}", msg, lines.join("\n"))
+}
+
 /// True once HAS has created its schema (`puru_has.ref_data`).
 async fn has_schema_present(pool: &mysql_async::Pool) -> bool {
     let Ok(mut conn) = pool.get_conn().await else { return false };
@@ -388,7 +418,19 @@ pub async fn wait_for_auth_schema(timeout: std::time::Duration) -> bool {
     let pool = create_mysql_pool(&config);
     let deadline = std::time::Instant::now() + timeout;
     let mut found = false;
+    let mut exited_polls = 0u32;
     while std::time::Instant::now() < deadline {
+        // Native: auth creates this table itself — if its process is gone the
+        // table won't appear, so stop waiting (the caller seeds anyway).
+        if crate::services::auth_process_exited() {
+            exited_polls += 1;
+            if exited_polls >= 3 {
+                tracing::warn!("Setup: puru-auth process exited — not waiting for puru_auth.puru_config");
+                break;
+            }
+        } else {
+            exited_polls = 0;
+        }
         if let Ok(mut conn) = pool.get_conn().await {
             let n: Option<u64> = conn
                 .query_first(

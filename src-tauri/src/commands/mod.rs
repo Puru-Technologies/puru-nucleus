@@ -476,6 +476,33 @@ pub async fn mark_setup_completed() -> Result<(), String> {
     Ok(())
 }
 
+/// Clear the setup-completed flag, so the app treats this machine as mid-setup
+/// again (Setup screen shown first, boot-task self-heal off). For re-running
+/// setup on a box that was marked complete too early.
+#[tauri::command]
+pub async fn mark_setup_incomplete() -> Result<(), String> {
+    let mut config = crate::config::load_config().map_err(|e| e.to_string())?;
+    if config.setup_completed {
+        config.setup_completed = false;
+        crate::config::save_config(&config).map_err(|e| e.to_string())?;
+        crate::audit::record("setup-ui", "nucleus.toml", "setup_completed", "true", "false", None);
+    }
+    Ok(())
+}
+
+/// This server's settings vs the hospital's cloud record (Setup → Sync with cloud).
+#[tauri::command]
+pub async fn sync_cloud_compare() -> Result<crate::cloud_sync::SyncReport, String> {
+    crate::cloud_sync::compare().await
+}
+
+/// Copy one property between this server and the cloud record.
+/// `direction`: "to_local" (cloud → server) or "to_cloud" (server → cloud).
+#[tauri::command]
+pub async fn sync_cloud_apply(field: String, direction: String) -> Result<String, String> {
+    crate::cloud_sync::apply(&field, &direction).await
+}
+
 /// Sync config to cloud
 #[tauri::command]
 pub async fn sync_config_to_cloud() -> Result<(), String> {
@@ -2874,6 +2901,8 @@ pub(crate) async fn sync_native_services(
             success: ready,
             message: if ready {
                 "Auth is ready — starting remaining services".into()
+            } else if crate::services::auth_process_exited() {
+                "Auth stopped during startup — see the auth log on the Setup screen; starting remaining services anyway".into()
             } else {
                 "Auth not ready after 90s — starting remaining services anyway".into()
             },

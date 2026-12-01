@@ -619,6 +619,27 @@ pub fn is_manually_stopped(name: &str) -> bool {
 }
 
 /// Get logs — dispatches based on deployment mode.
+/// Last `n` lines of puru-auth's own log — the native log file or the Docker
+/// container's output. Used to put the *reason* auth didn't come up into setup
+/// errors. Empty string when the log can't be read.
+pub async fn auth_log_tail(n: u64) -> String {
+    let Ok(config) = crate::config::load_config() else { return String::new() };
+    let name = match config.deployment_mode {
+        DeploymentMode::Docker => "auth",
+        DeploymentMode::Native => "puru-auth",
+    };
+    get_container_logs(name, n, None, None).await.unwrap_or_default()
+}
+
+/// Native mode only: true once auth was launched and its process has since
+/// exited. Always false in Docker mode, where the restart policy revives it.
+pub fn auth_process_exited() -> bool {
+    match crate::config::load_config() {
+        Ok(c) if c.deployment_mode == DeploymentMode::Native => native::has_exited(&c, "puru-auth"),
+        _ => false,
+    }
+}
+
 pub async fn get_container_logs(
     container_name: &str,
     tail: u64,

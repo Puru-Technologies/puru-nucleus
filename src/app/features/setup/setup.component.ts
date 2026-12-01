@@ -1,4 +1,4 @@
-import { Component, OnInit, inject } from '@angular/core';
+import { Component, OnDestroy, OnInit, inject } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { Router } from '@angular/router';
@@ -8,15 +8,44 @@ import { NotificationService } from '../../core/services/notification.service';
 import { ConnectionService } from '../../core/services/connection.service';
 import { open } from '@tauri-apps/plugin-dialog';
 import { PuruProgressComponent } from '../../core/components/puru-progress.component';
+import { resetSetupCache } from '../../core/guards/init.guard';
 
 interface SetupStep {
   label: string;
-  status: 'pending' | 'in_progress' | 'completed' | 'error';
+  status: 'pending' | 'in_progress' | 'completed' | 'error' | 'skipped';
   message?: string;
   /** Live download progress (0–100) for the JAR-pull step; undefined otherwise. */
   percent?: number;
   progressState?: 'active' | 'complete' | 'hold' | 'fail' | 'indeterminate';
 }
+
+type SyncRow = { field: string; label: string; local: string; cloud: string; local_target: string | null };
+type SyncDirection = 'to_local' | 'to_cloud';
+type SyncReport = { hospital_code: string; deployment_mode: string; rows: SyncRow[]; notes: string[] };
+
+type NativeAction = { service: string; action: string; success: boolean; message: string };
+
+/**
+ * Setup-run state, kept outside the component so it survives navigation. The
+ * diagnostic screens (Services, Logs, Inbox, Software) are reachable during
+ * setup; leaving to check them must not wipe the progress of a run that is
+ * still going — the run's promises keep mutating these same objects, and a
+ * fresh SetupComponent picks them back up.
+ */
+const run = {
+  steps: [] as SetupStep[],
+  stepsKey: '',
+  nativeActions: [] as NativeAction[],
+  setupInProgress: false,
+  singleStepIndex: null as number | null,
+  authLog: '',
+};
+
+/** A step the run is finished with — done, or deliberately skipped by the operator. */
+const isDone = (s: SetupStep): boolean => s.status === 'completed' || s.status === 'skipped';
+
+/** Steps that start or wait on puru-auth — the live auth log shows while one runs or has failed. */
+const AUTH_STEP_PREFIXES = ['Start', 'Health check', 'Seed database', 'Initialize roles'];
 
 @Component({
   selector: 'app-setup',
@@ -67,7 +96,17 @@ interface SetupStep {
                     </div>
                     <div class="field form-field">
                       <label>MySQL Password</label>
-                      <input class="input" type="password" [(ngModel)]="config.mysql_password">
+                      <div class="pw-row">
+                        <input class="input" [type]="showMysqlPassword ? 'text' : 'password'" [(ngModel)]="config.mysql_password">
+                        <button class="pw-btn" type="button" (click)="showMysqlPassword = !showMysqlPassword"
+                                [title]="showMysqlPassword ? 'Hide password' : 'Show password'">
+                          <span class="material-icons">{{ showMysqlPassword ? 'visibility_off' : 'visibility' }}</span>
+                        </button>
+                        <button class="pw-btn" type="button" (click)="copyMysqlCredentials()" [disabled]="!config.mysql_password"
+                                title="Copy host, port, user and password (for MySQL Workbench)">
+                          <span class="material-icons">content_copy</span>
+                        </button>
+                      </div>
                       <span class="field-hint">Root password for the MySQL server</span>
                     </div>
                   </div>
@@ -384,6 +423,8 @@ interface SetupStep {
                     <div class="step-indicator">
                       @if (step.status === 'completed') {
                         <span class="material-icons">check</span>
+                      } @else if (step.status === 'skipped') {
+                        <span class="material-icons">skip_next</span>
                       } @else if (step.status === 'in_progress') {
                         <span class="spinner" style="width:18px;height:18px"></span>
                       } @else if (step.status === 'error') {
@@ -415,6 +456,17 @@ interface SetupStep {
                         Run
                       </button>
                     }
+                    <!-- Skip: on any step not done and not running — including steps
+                         still ahead of an in-progress full run (e.g. HTTPS). -->
+                    @if (step.status !== 'completed' && step.status !== 'skipped' && step.status !== 'in_progress') {
+                      <button class="step-run step-skip" (click)="skipStep(i)"
+                              [class.step-skip-solo]="setupInProgress"
+                              [disabled]="singleStepIndex !== null"
+                              title="Skip this step — setup carries on without it. Use Run later to do it.">
+                        <span class="material-icons">skip_next</span>
+                        Skip
+                      </button>
+                    }
                   </div>
                 }
               </div>
@@ -440,6 +492,185 @@ interface SetupStep {
                       <span class="na-msg">{{ a.message }}</span>
                     </div>
                   }
+                </div>
+              </div>
+            }
+
+            <!-- Live auth log while setup waits on auth (start / health / seed / roles) -->
+            @if (showAuthLog) {
+              <div class="setup-section">
+                <h3>
+                  <span class="material-icons section-icon">article</span>
+                  Auth log
+                  @if (authLogLive) { <span class="auth-log-live">live</span> }
+                </h3>
+                <pre class="auth-log">{{ authLog || 'Waiting for puru-auth to write its log…' }}</pre>
+                <span class="field-hint">Last {{ AUTH_LOG_LINES }} lines. Full logs: Services or Logs in the menu — reachable during setup.</span>
+              </div>
+            }
+
+            <!-- Setup status: mark complete / incomplete by hand (local or remote daemon) -->
+              <div class="setup-section">
+                <h3>
+                  <span class="material-icons section-icon">flag</span>
+                  Setup status
+                </h3>
+                <div class="status-row">
+                  @if (setupMarkedComplete) {
+                    <span class="status-pill status-done"><span class="material-icons">check_circle</span> Marked complete</span>
+                    <span class="field-hint">Setup screen is no longer forced on start; daemon boot task self-heals.</span>
+                    <button class="btn btn-stroked btn-sm" (click)="pendingMark = false" [disabled]="markingSetup || setupInProgress || pendingMark !== null">
+                      Mark incomplete
+                    </button>
+                  } @else {
+                    <span class="status-pill status-open"><span class="material-icons">pending</span> Not complete</span>
+                    <span class="field-hint">Nucleus opens on Setup until this is complete.</span>
+                    <button class="btn btn-stroked btn-sm" (click)="pendingMark = true" [disabled]="markingSetup || setupInProgress || pendingMark !== null">
+                      Mark complete
+                    </button>
+                  }
+                </div>
+                @if (pendingMark !== null) {
+                  <div class="decide-card">
+                    <div class="decide-title">
+                      {{ pendingMark ? 'Mark setup as complete?' : 'Mark setup as incomplete?' }}
+                    </div>
+                    <div class="decide-body">
+                      @if (pendingMark) {
+                        Nucleus stops opening on the Setup screen, and the daemon's boot task is reinstalled automatically if it goes missing.
+                        Steps that are not done stay as they are — you can still run them from here.
+                      } @else {
+                        Nucleus opens on the Setup screen until setup is finished again. Services, data and settings are not touched.
+                      }
+                    </div>
+                    <div class="decide-actions">
+                      <button class="btn btn-stroked btn-sm" (click)="pendingMark = null" [disabled]="markingSetup">Cancel</button>
+                      <button class="btn btn-primary btn-sm" (click)="markSetup(pendingMark)" [disabled]="markingSetup">
+                        @if (markingSetup) { <span class="spinner" style="width:12px;height:12px"></span> }
+                        {{ pendingMark ? 'Mark complete' : 'Mark incomplete' }}
+                      </button>
+                    </div>
+                  </div>
+                }
+              </div>
+
+              <!-- Sync with the cloud record (GUI form of the puru-nucleus sync command) -->
+              <div class="setup-section">
+                <h3>
+                  <span class="material-icons section-icon">cloud_sync</span>
+                  Sync with cloud
+                </h3>
+                <p class="section-desc">
+                  Compare this server's settings with the hospital's cloud record, then pick which value wins for each property.
+                  Every change is written to the audit log.
+                </p>
+                <button class="btn btn-stroked btn-sm" (click)="openSyncDialog()">
+                  <span class="material-icons">cloud_sync</span> Sync with cloud…
+                </button>
+              </div>
+
+            @if (syncDialogOpen) {
+              <div class="sync-backdrop" (click)="closeSyncDialog()">
+                <div class="sync-dialog" (click)="$event.stopPropagation()" role="dialog" aria-label="Sync with cloud">
+                  <div class="sync-dialog-head">
+                    <div>
+                      <div class="sync-dialog-title">Sync with cloud</div>
+                      <div class="sync-dialog-sub">
+                        @if (cloudSync) { {{ cloudSync.hospital_code }} · {{ cloudSync.deployment_mode }} · }
+                        Click the value that should win. The other side is overwritten with it.
+                      </div>
+                    </div>
+                    <button class="icon-btn" (click)="loadCloudSync()" [disabled]="cloudSyncLoading || cloudSyncApplying" title="Refresh">
+                      <span class="material-icons">refresh</span>
+                    </button>
+                    <button class="icon-btn" (click)="closeSyncDialog()" [disabled]="cloudSyncApplying" title="Close">
+                      <span class="material-icons">close</span>
+                    </button>
+                  </div>
+
+                  <div class="sync-dialog-body">
+                    @if (cloudSyncLoading && !cloudSync) {
+                      <div class="sync-loading"><span class="spinner" style="width:18px;height:18px"></span> Reading this server and the cloud record…</div>
+                    }
+                    @if (cloudSyncError) {
+                      <div class="sync-error">{{ cloudSyncError }}</div>
+                    }
+                    @if (cloudSync) {
+                      @for (n of cloudSync.notes; track n) {
+                        <span class="infra-note"><span class="material-icons">info_outline</span> {{ n }}</span>
+                      }
+                      @if (differingCount > 0) {
+                        <div class="sync-bulk">
+                          <span>{{ differingCount }} propert{{ differingCount === 1 ? 'y differs' : 'ies differ' }}</span>
+                          <button class="btn btn-stroked btn-xs" (click)="pickAll('to_local')" [disabled]="cloudSyncApplying">Pick all cloud values</button>
+                          <button class="btn btn-stroked btn-xs" (click)="pickAll('to_cloud')" [disabled]="cloudSyncApplying">Pick all server values</button>
+                          <button class="btn btn-stroked btn-xs" (click)="clearSyncChoices()" [disabled]="cloudSyncApplying">Keep all</button>
+                        </div>
+                      }
+                      <div class="sync-grid">
+                        <div class="sg-head">Property</div>
+                        <div class="sg-head">This server</div>
+                        <div class="sg-head">Cloud</div>
+                        @for (r of cloudSync.rows; track r.field) {
+                          <div class="sg-label">
+                            {{ r.label }}
+                            @if (r.local === r.cloud) {
+                              <span class="sync-same"><span class="material-icons">check</span> same</span>
+                            }
+                            @if (syncResult[r.field]) {
+                              <div class="sync-result" [class.sync-result-err]="!syncResult[r.field].ok">{{ syncResult[r.field].text }}</div>
+                            }
+                          </div>
+                          @if (r.local === r.cloud) {
+                            <div class="sg-val sg-static">{{ r.local || '—' }}</div>
+                            <div class="sg-val sg-static">{{ r.cloud || '—' }}</div>
+                          } @else {
+                            <button type="button" class="sg-val sg-pick"
+                                    [class.win]="syncChoice[r.field] === 'to_cloud'"
+                                    [class.lose]="syncChoice[r.field] === 'to_local'"
+                                    [disabled]="!r.local || cloudSyncApplying"
+                                    (click)="toggleSyncChoice(r, 'to_cloud')"
+                                    [title]="r.local ? 'Keep the value on this server — overwrite the cloud record' : 'Not set on this server'">
+                              <span class="sg-text">{{ r.local || '(not set)' }}</span>
+                              @if (syncChoice[r.field] === 'to_cloud') {
+                                <span class="sg-tag tag-win">wins → overwrites cloud</span>
+                              } @else if (syncChoice[r.field] === 'to_local') {
+                                <span class="sg-tag tag-lose">will be overwritten</span>
+                              }
+                            </button>
+                            <button type="button" class="sg-val sg-pick"
+                                    [class.win]="syncChoice[r.field] === 'to_local'"
+                                    [class.lose]="syncChoice[r.field] === 'to_cloud'"
+                                    [disabled]="!r.cloud || !r.local_target || cloudSyncApplying"
+                                    (click)="toggleSyncChoice(r, 'to_local')"
+                                    [title]="!r.cloud ? 'Not set in the cloud record' : !r.local_target ? 'Cannot be set on this server' : 'Use the cloud value — writes to ' + r.local_target">
+                              <span class="sg-text">{{ r.cloud || '(not set)' }}</span>
+                              @if (syncChoice[r.field] === 'to_local') {
+                                <span class="sg-tag tag-win">wins → overwrites {{ r.local_target }}</span>
+                              } @else if (syncChoice[r.field] === 'to_cloud') {
+                                <span class="sg-tag tag-lose">will be overwritten</span>
+                              }
+                            </button>
+                          }
+                        }
+                      </div>
+                    }
+                  </div>
+
+                  <div class="sync-dialog-foot">
+                    <span class="sync-foot-note">
+                      @if (syncPlan.length) {
+                        {{ syncPlan.length }} value{{ syncPlan.length === 1 ? '' : 's' }} will be overwritten
+                      } @else {
+                        Nothing selected — unpicked properties are left as they are
+                      }
+                    </span>
+                    <button class="btn btn-stroked btn-sm" (click)="closeSyncDialog()" [disabled]="cloudSyncApplying">Close</button>
+                    <button class="btn btn-primary btn-sm" (click)="applySyncPlan()" [disabled]="!syncPlan.length || cloudSyncApplying">
+                      @if (cloudSyncApplying) { <span class="spinner" style="width:12px;height:12px"></span> }
+                      Apply{{ syncPlan.length ? ' ' + syncPlan.length + ' change' + (syncPlan.length === 1 ? '' : 's') : '' }}
+                    </button>
+                  </div>
                 </div>
               </div>
             }
@@ -504,7 +735,7 @@ interface SetupStep {
           <!-- Start Setup button (Phase 2) -->
           @if (configSaved && !setupInProgress && !setupComplete) {
             <button class="btn btn-primary" (click)="startSetup()" [disabled]="!allPrerequisitesMet">
-              Start Setup
+              {{ hasStartedSteps ? 'Continue Setup' : 'Start Setup' }}
             </button>
           }
           @if (setupComplete) {
@@ -1053,6 +1284,12 @@ interface SetupStep {
         background: #ffebee;
         .step-indicator { color: #f44336; }
       }
+
+      &.step-skipped {
+        background: #f1f5f9;
+        .step-label { color: #64748b; }
+        .step-indicator { color: #94a3b8; }
+      }
     }
 
     .step-indicator {
@@ -1118,6 +1355,8 @@ interface SetupStep {
       transition: background 0.15s ease, color 0.15s ease;
     }
     .step-run .material-icons { font-size: 16px; }
+    .step-skip { margin-left: 6px; }
+    .step-skip-solo { margin-left: auto; }
     .step-run:hover:not(:disabled) { background: var(--brand-blue, #009efb); color: #fff; }
     .step-run:disabled { opacity: 0.45; cursor: default; }
 
@@ -1294,9 +1533,132 @@ interface SetupStep {
       display: flex;
       justify-content: flex-end;
     }
+
+    .status-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .status-row .btn { margin-left: auto; }
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 10px;
+      border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .status-pill .material-icons { font-size: 15px; }
+    .status-done { background: #dcfce7; color: #166534; }
+    .status-open { background: #fef3c7; color: #92400e; }
+
+    .sync-error { margin-top: 8px; color: var(--brand-red, #e83a3a); font-size: 13px; white-space: pre-line; }
+    .sync-table { width: 100%; margin-top: 10px; border-collapse: collapse; font-size: 13px; }
+    .sync-table th {
+      text-align: left; font-weight: 600; color: #64748b; font-size: 11px;
+      text-transform: uppercase; padding: 6px 8px; border-bottom: 1px solid #e2e8f0;
+    }
+    .sync-table td { padding: 7px 8px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+    .sync-table tr.sync-differs td { background: #fffbeb; }
+    .sync-label { font-weight: 500; white-space: nowrap; }
+    .sync-val { word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+    .sync-actions { white-space: nowrap; text-align: right; }
+    .sync-actions .btn + .btn { margin-left: 4px; }
+    .sync-same { display: inline-flex; align-items: center; gap: 2px; color: #16a34a; font-size: 12px; }
+    .sync-same .material-icons { font-size: 14px; }
+    .seg-xs { display: inline-flex; }
+    .seg-xs .seg-btn { padding: 3px 9px; font-size: 12px; }
+    .sync-result { margin-top: 3px; font-size: 11.5px; color: #16a34a; white-space: normal; }
+    .sync-result-err { color: var(--brand-red, #e83a3a); }
+
+    .sync-backdrop {
+      position: fixed; inset: 0; z-index: 1000; background: rgba(15, 23, 42, .45);
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .sync-dialog {
+      background: #fff; border-radius: 10px; width: min(860px, 100%); max-height: 88vh;
+      display: flex; flex-direction: column; box-shadow: 0 20px 50px rgba(0,0,0,.25);
+    }
+    .sync-dialog-head {
+      display: flex; align-items: flex-start; gap: 6px; padding: 14px 16px 10px;
+      border-bottom: 1px solid #e2e8f0;
+    }
+    .sync-dialog-head > div:first-child { flex: 1; }
+    .sync-dialog-title { font-size: 16px; font-weight: 600; color: #0f172a; }
+    .sync-dialog-sub { font-size: 12.5px; color: #64748b; margin-top: 2px; }
+    .icon-btn {
+      border: none; background: transparent; cursor: pointer; color: #475569;
+      width: 30px; height: 30px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center;
+    }
+    .icon-btn:hover:not(:disabled) { background: #f1f5f9; }
+    .icon-btn:disabled { opacity: .4; cursor: default; }
+    .sync-dialog-body { padding: 12px 16px; overflow: auto; flex: 1; }
+    .sync-dialog-foot {
+      display: flex; align-items: center; gap: 8px; padding: 10px 16px;
+      border-top: 1px solid #e2e8f0; background: #f8fafc; border-radius: 0 0 10px 10px;
+    }
+    .sync-foot-note { flex: 1; font-size: 12.5px; color: #64748b; }
+    .sync-loading { display: flex; align-items: center; gap: 8px; color: #64748b; font-size: 13px; padding: 12px 0; }
+    .sync-bulk { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 4px 0 10px; font-size: 12.5px; color: #475569; }
+    .sync-bulk span { margin-right: auto; font-weight: 500; }
+    .sync-grid { display: grid; grid-template-columns: 170px 1fr 1fr; gap: 6px 10px; align-items: stretch; }
+    .sg-head { font-size: 11px; font-weight: 600; text-transform: uppercase; color: #64748b; padding-bottom: 2px; }
+    .sg-label { font-size: 13px; font-weight: 500; padding: 8px 0; }
+    .sg-label .sync-same { margin-left: 6px; }
+    .sg-val {
+      text-align: left; border-radius: 7px; padding: 8px 10px; font-size: 12px;
+      font-family: ui-monospace, Menlo, Consolas, monospace; word-break: break-all;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .sg-static { background: #f8fafc; color: #475569; border: 1px solid #f1f5f9; }
+    .sg-pick { border: 1.5px solid #fcd34d; background: #fffbeb; color: #0f172a; cursor: pointer; }
+    .sg-pick:hover:not(:disabled) { border-color: #3b82f6; }
+    .sg-pick:disabled { cursor: default; opacity: .55; }
+    .sg-pick.win { border-color: #16a34a; background: #f0fdf4; box-shadow: 0 0 0 2px rgba(22,163,74,.15); }
+    .sg-pick.lose { border-color: #e2e8f0; background: #f8fafc; }
+    .sg-pick.lose .sg-text { color: #94a3b8; text-decoration: line-through; }
+    .sg-tag { font-family: system-ui, sans-serif; font-size: 11px; font-weight: 600; }
+    .tag-win { color: #15803d; }
+    .tag-lose { color: #b45309; }
+
+    .decide-card {
+      margin-top: 12px; padding: 12px 14px; border: 1px solid #bfdbfe;
+      background: #eff6ff; border-radius: 8px;
+    }
+    .decide-title { font-weight: 600; font-size: 13.5px; margin-bottom: 6px; color: #1e3a8a; }
+    .decide-body { font-size: 13px; color: #334155; line-height: 1.5; }
+    .decide-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+    .plan-row {
+      display: grid; grid-template-columns: 140px 1fr; gap: 2px 12px;
+      padding: 6px 0; border-bottom: 1px solid #dbeafe; font-size: 13px;
+    }
+    .plan-label { font-weight: 500; grid-row: span 2; }
+    .plan-where { font-size: 11.5px; color: #64748b; }
+    .plan-change { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+    .plan-change .material-icons { font-size: 14px; color: #64748b; }
+    .plan-old { color: #94a3b8; text-decoration: line-through; word-break: break-all; }
+    .plan-new { color: #0f172a; font-weight: 600; word-break: break-all; }
+
+    .btn-xs { padding: 2px 8px; font-size: 12px; display: inline-flex; align-items: center; gap: 3px; }
+    .btn-xs .material-icons { font-size: 14px; }
+
+    .pw-row { display: flex; gap: 4px; align-items: center; }
+    .pw-row .input { flex: 1; min-width: 0; }
+    .pw-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 32px; height: 32px; border: 1px solid #cbd5e1; border-radius: 6px;
+      background: #fff; color: #475569; cursor: pointer;
+    }
+    .pw-btn:hover:not(:disabled) { background: #f1f5f9; }
+    .pw-btn:disabled { opacity: .4; cursor: default; }
+    .pw-btn .material-icons { font-size: 16px; }
+
+    .auth-log {
+      margin: 0; max-height: 280px; overflow: auto;
+      background: #0f172a; color: #e2e8f0; border-radius: 6px; padding: 10px 12px;
+      font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .auth-log-live {
+      margin-left: 8px; padding: 1px 6px; border-radius: 4px; font-size: 10px;
+      font-weight: 600; text-transform: uppercase; background: #dcfce7; color: #166534;
+    }
   `]
 })
-export class SetupComponent implements OnInit {
+export class SetupComponent implements OnInit, OnDestroy {
   private tauri = inject(TauriService);
   private notification = inject(NotificationService);
   private conn = inject(ConnectionService);
@@ -1325,19 +1687,45 @@ export class SetupComponent implements OnInit {
   manualDownloadProgress: ManualDownloadProgress | null = null;
   manualDownloadResults: ManualDownloadResult[] = [];
   detectionResult: DetectionResult | null = null;
-  setupInProgress = false;
+  get setupInProgress(): boolean { return run.setupInProgress; }
+  set setupInProgress(v: boolean) { run.setupInProgress = v; }
   setupComplete = false;
   /** Index of the step currently running via the per-step "Run" button, or null. */
-  singleStepIndex: number | null = null;
+  get singleStepIndex(): number | null { return run.singleStepIndex; }
+  set singleStepIndex(v: number | null) { run.singleStepIndex = v; }
+  showMysqlPassword = false;
+
+  /** nucleus.toml `setup_completed` — what the init guard checks. */
+  setupMarkedComplete = false;
+  markingSetup = false;
+
+  cloudSync: SyncReport | null = null;
+  cloudSyncLoading = false;
+  cloudSyncError: string | null = null;
+  /** The operator's pick per differing row: copy which way (absent = keep as is). */
+  syncChoice: Record<string, SyncDirection> = {};
+  /** Outcome of the last apply, per row. */
+  syncResult: Record<string, { ok: boolean; text: string }> = {};
+  cloudSyncApplying = false;
+  syncDialogOpen = false;
+  /** Pending "mark complete/incomplete" decision shown inline, or null. */
+  pendingMark: boolean | null = null;
+
+  readonly AUTH_LOG_LINES = 25;
+  get authLog(): string { return run.authLog; }
+  private authLogTimer: ReturnType<typeof setInterval> | null = null;
+  private authLogFetching = false;
   tlsStatus: any = null;
   adopting = false;
   mismatchError: string | null = null;
   configMismatches: Array<{ field: string; config_value: string; detected_value: string; choice: 'config' | 'detected' }> = [];
   enabledServices: string[] = [];
   infraNotes: string[] = [];
-  nativeActions: { service: string; action: string; success: boolean; message: string }[] = [];
+  get nativeActions(): NativeAction[] { return run.nativeActions; }
+  set nativeActions(v: NativeAction[]) { run.nativeActions = v; }
 
-  steps: SetupStep[] = [];
+  get steps(): SetupStep[] { return run.steps; }
+  set steps(v: SetupStep[]) { run.steps = v; }
 
   private dockerSteps: SetupStep[] = [
     { label: 'Check prerequisites', status: 'pending' },
@@ -1377,18 +1765,196 @@ export class SetupComponent implements OnInit {
     return this.prerequisites.length > 0 && this.prerequisites.every(p => p.installed);
   }
 
+  /** Some steps already done/skipped → the main button continues from the first open one. */
+  get hasStartedSteps(): boolean {
+    return this.steps.some(s => isDone(s));
+  }
+
   get progressPercent(): number {
-    const completed = this.steps.filter(s => s.status === 'completed').length;
+    const completed = this.steps.filter(s => isDone(s)).length;
     return Math.round((completed / this.steps.length) * 100);
   }
 
   ngOnInit(): void {
     this.loadConfig();
+    this.authLogTimer = setInterval(() => this.pollAuthLog(), 3000);
+  }
+
+  ngOnDestroy(): void {
+    if (this.authLogTimer) clearInterval(this.authLogTimer);
+  }
+
+  private get authSteps(): SetupStep[] {
+    return this.steps.filter(s => AUTH_STEP_PREFIXES.some(p => s.label.startsWith(p)));
+  }
+
+  /** An auth-related step is running right now → the log panel refreshes. */
+  get authLogLive(): boolean {
+    return this.authSteps.some(s => s.status === 'in_progress');
+  }
+
+  /** Show the panel while auth is being waited on, and keep it after a failure. */
+  get showAuthLog(): boolean {
+    return this.authSteps.some(s => s.status === 'in_progress' || s.status === 'error');
+  }
+
+  /** Tail auth's log (native file or Docker container) while an auth step runs. */
+  private async pollAuthLog(): Promise<void> {
+    if (!this.authLogLive || this.authLogFetching || !this.config) return;
+    this.authLogFetching = true;
+    try {
+      const name = this.config.deployment_mode === 'native' ? 'puru-auth' : 'auth';
+      run.authLog = await this.tauri.invokeSilent<string>('get_container_logs', {
+        containerName: name,
+        tail: this.AUTH_LOG_LINES,
+      });
+    } catch {
+      // Not started yet / log not written yet — keep the last snapshot.
+    } finally {
+      this.authLogFetching = false;
+    }
+  }
+
+  /** Mark setup complete / incomplete by hand (nucleus.toml `setup_completed`). */
+  async markSetup(complete: boolean): Promise<void> {
+    this.markingSetup = true;
+    try {
+      await this.tauri.invoke(complete ? 'mark_setup_completed' : 'mark_setup_incomplete');
+      this.setupMarkedComplete = complete;
+      resetSetupCache();
+      this.notification.success(complete ? 'Setup marked complete' : 'Setup marked incomplete');
+    } catch {
+      // Error handled by TauriService
+    } finally {
+      this.markingSetup = false;
+      this.pendingMark = null;
+    }
+  }
+
+  async loadCloudSync(): Promise<void> {
+    this.cloudSyncLoading = true;
+    this.cloudSyncError = null;
+    try {
+      this.cloudSync = await this.tauri.invokeSilent<SyncReport>('sync_cloud_compare');
+      // Drop picks for rows that no longer differ (or no longer allow that direction).
+      const keep: Record<string, SyncDirection> = {};
+      for (const r of this.cloudSync.rows) {
+        const d = this.syncChoice[r.field];
+        if (d && r.local !== r.cloud && this.directionAllowed(r, d)) keep[r.field] = d;
+      }
+      this.syncChoice = keep;
+    } catch (e) {
+      this.cloudSyncError = String(e);
+    } finally {
+      this.cloudSyncLoading = false;
+    }
+  }
+
+  private directionAllowed(r: SyncRow, d: SyncDirection): boolean {
+    return d === 'to_cloud' ? !!r.local : !!(r.cloud && r.local_target);
+  }
+
+  setSyncChoice(r: SyncRow, d: SyncDirection | null): void {
+    const next = { ...this.syncChoice };
+    if (d) next[r.field] = d; else delete next[r.field];
+    this.syncChoice = next;
+  }
+
+  clearSyncChoices(): void {
+    this.syncChoice = {};
+  }
+
+  openSyncDialog(): void {
+    this.syncDialogOpen = true;
+    this.syncResult = {};
+    this.syncChoice = {};
+    void this.loadCloudSync();
+  }
+
+  closeSyncDialog(): void {
+    if (this.cloudSyncApplying) return;
+    this.syncDialogOpen = false;
+  }
+
+  /** Click a value card: it wins (click again to keep both as they are). */
+  toggleSyncChoice(r: SyncRow, d: SyncDirection): void {
+    this.setSyncChoice(r, this.syncChoice[r.field] === d ? null : d);
+  }
+
+  get differingCount(): number {
+    return this.cloudSync?.rows.filter(r => r.local !== r.cloud).length ?? 0;
+  }
+
+  /** Pick one side for every differing row where that side can win. */
+  pickAll(d: SyncDirection): void {
+    const next: Record<string, SyncDirection> = {};
+    for (const r of this.cloudSync?.rows ?? []) {
+      if (r.local !== r.cloud && this.directionAllowed(r, d)) next[r.field] = d;
+    }
+    this.syncChoice = next;
+  }
+
+  /** The operator's picks, in table order — what "Apply" will do. */
+  get syncPlan(): { row: SyncRow; direction: SyncDirection }[] {
+    if (!this.cloudSync) return [];
+    return this.cloudSync.rows
+      .filter(r => this.syncChoice[r.field])
+      .map(r => ({ row: r, direction: this.syncChoice[r.field] }));
+  }
+
+  /** Apply every picked change, one property at a time; report each row's outcome. */
+  async applySyncPlan(): Promise<void> {
+    const plan = this.syncPlan;
+    if (!plan.length) return;
+    this.cloudSyncApplying = true;
+    this.syncResult = {};
+    let ok = 0;
+    let touchedLocal = false;
+    try {
+      for (const { row, direction } of plan) {
+        try {
+          const msg = await this.tauri.invokeSilent<string>('sync_cloud_apply', { field: row.field, direction });
+          this.syncResult[row.field] = { ok: true, text: msg };
+          ok++;
+          if (direction === 'to_local') touchedLocal = true;
+        } catch (e) {
+          this.syncResult[row.field] = { ok: false, text: String(e) };
+        }
+      }
+      if (ok === plan.length) {
+        this.notification.success(`${ok} change${ok === 1 ? '' : 's'} applied`);
+      } else {
+        this.notification.error(`${plan.length - ok} of ${plan.length} changes failed — see the table`);
+      }
+      const results = this.syncResult;
+      this.syncChoice = {};
+      await this.loadCloudSync();
+      this.syncResult = results;
+      // Server IP / data folder live in nucleus.toml — keep the form in step.
+      if (touchedLocal) {
+        this.config = await this.tauri.invoke<NucleusConfig>('get_config');
+      }
+    } finally {
+      this.cloudSyncApplying = false;
+    }
+  }
+
+  async copyMysqlCredentials(): Promise<void> {
+    if (!this.config) return;
+    const c = this.config;
+    const text = `Host: ${c.mysql_host || '127.0.0.1'}\nPort: ${c.mysql_port || 3306}\nUser: ${c.mysql_user || 'root'}\nPassword: ${c.mysql_password}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      this.notification.success('MySQL credentials copied');
+    } catch {
+      this.notification.error('Could not copy to clipboard');
+    }
   }
 
   async loadConfig(): Promise<void> {
     try {
       this.config = await this.tauri.invoke<NucleusConfig>('get_config');
+      this.setupMarkedComplete = !!this.config.setup_completed;
       this.puruDataPath = this.config.puru_data_path || '';
       await this.checkCredsStatus();
 
@@ -1541,6 +2107,15 @@ export class SetupComponent implements OnInit {
   private initSteps(): void {
     const isNative = this.config?.deployment_mode === 'native';
     const source = isNative ? this.nativeSteps : this.dockerSteps;
+    const key = source.map(s => s.label).join('|');
+    // Coming back to Setup mid-run (or after it): keep the live step state
+    // instead of resetting every step to pending.
+    const busy = run.setupInProgress || run.singleStepIndex !== null;
+    if (run.stepsKey === key && run.steps.length && (busy || run.steps.some(s => s.status !== 'pending'))) {
+      return;
+    }
+    run.stepsKey = key;
+    run.authLog = '';
     this.steps = source.map(s => ({ ...s, status: 'pending' as const }));
   }
 
@@ -1855,7 +2430,7 @@ export class SetupComponent implements OnInit {
 
     try {
       for (let i = 0; i < this.steps.length; i++) {
-        if (this.steps[i].status === 'completed') continue;
+        if (isDone(this.steps[i])) continue;
 
         this.steps[i].status = 'in_progress';
 
@@ -1887,7 +2462,7 @@ export class SetupComponent implements OnInit {
    * them back to /setup, and the daemon's boot-task self-heal stays disabled.
    */
   private async finalizeSetupIfDone(): Promise<void> {
-    if (!this.steps.length || !this.steps.every(s => s.status === 'completed')) {
+    if (!this.steps.length || !this.steps.every(s => isDone(s))) {
       return;
     }
 
@@ -1897,6 +2472,7 @@ export class SetupComponent implements OnInit {
     // default from now on (revealed again via the Configuration unlock button).
     try {
       await this.tauri.invokeSilent('mark_setup_completed');
+      this.setupMarkedComplete = true;
     } catch { /* non-critical */ }
 
     // Load TLS status after setup
@@ -1940,6 +2516,22 @@ export class SetupComponent implements OnInit {
       detach();
       this.singleStepIndex = null;
     }
+  }
+
+  /**
+   * Mark a step skipped: the full run passes over it and setup can still finish.
+   * For optional steps (HTTPS, local domain, backups) or ones done by hand.
+   * Run on a skipped step still executes it later.
+   */
+  skipStep(index: number): void {
+    const step = this.steps[index];
+    if (!step || step.status === 'in_progress') return;
+    step.status = 'skipped';
+    step.message = 'Skipped — use Run to do this step later';
+    step.percent = undefined;
+    step.progressState = undefined;
+    // The last outstanding step may have just been skipped.
+    if (!this.setupInProgress) void this.finalizeSetupIfDone();
   }
 
   private async executeStep(index: number): Promise<void> {

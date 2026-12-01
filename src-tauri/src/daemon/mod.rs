@@ -185,6 +185,11 @@ pub async fn run_daemon() {
         .route("/api/setup/backups", post(routes::setup_configure_backups))
         .route("/api/setup/tls", post(routes::setup_tls))
         .route("/api/setup/reset", post(routes::setup_reset))
+        .route("/api/setup/mark-complete", post(routes::mark_setup_completed))
+        .route("/api/setup/mark-incomplete", post(routes::mark_setup_incomplete))
+        // Setup → Sync with cloud (server settings vs the hospital's cloud record)
+        .route("/api/sync/cloud", get(routes::sync_cloud_compare))
+        .route("/api/sync/cloud/apply", post(routes::sync_cloud_apply))
         // Detection / prerequisites / deployment mode / modules
         .route("/api/detect", get(routes::detect_existing_setup))
         .route("/api/prerequisites", get(routes::check_prerequisites))

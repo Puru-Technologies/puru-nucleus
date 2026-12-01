@@ -48,6 +48,7 @@ mod installer;
 mod infra;
 mod onboard;
 mod existing_site;
+mod cloud_sync;
 
 use clap::Parser;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
@@ -545,6 +546,9 @@ fn run_gui(minimized: bool, elevated_restart: bool) {
             commands::get_config,
             commands::save_config,
             commands::mark_setup_completed,
+            commands::mark_setup_incomplete,
+            commands::sync_cloud_compare,
+            commands::sync_cloud_apply,
             commands::sync_config_to_cloud,
             commands::get_sync_status,
             // Detection

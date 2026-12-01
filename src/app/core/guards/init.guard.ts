@@ -16,6 +16,9 @@ let licenseVerified = false;
  */
 let setupCompleteVerified = false;
 
+/** Routes reachable before setup completes (still license-gated). */
+const SETUP_EXEMPT_PATHS = new Set(['setup', 'services', 'logs', 'inbox', 'software', 'alerts']);
+
 /**
  * Route guard that redirects to /activation when no license is activated, and
  * to /setup when setup hasn't been completed on the local machine. Applied to
@@ -46,9 +49,13 @@ export const initGuard: CanActivateFn = async (route: ActivatedRouteSnapshot) =>
   }
 
   // ── Setup-complete gate (local only) ──────────────────────────────────────
-  // Keep the Setup route itself reachable so the user can complete setup.
-  const targetPath = route.routeConfig?.path;
-  if (!conn.isRemote() && targetPath !== 'setup' && !setupCompleteVerified) {
+  // Keep the Setup route itself reachable so the user can complete setup, and
+  // the diagnostic screens too: when a setup step fails (e.g. auth won't come
+  // up) the operator needs Services/Logs to see why, Software to install MySQL
+  // Workbench, and Inbox to read what support sent. Locking those behind the
+  // very setup they're needed to fix left installs debugging blind.
+  const targetPath = route.routeConfig?.path ?? '';
+  if (!conn.isRemote() && !SETUP_EXEMPT_PATHS.has(targetPath) && !setupCompleteVerified) {
     try {
       const cfg = await invoke<{ setup_completed?: boolean }>('get_config');
       if (cfg?.setup_completed) {
@@ -69,5 +76,10 @@ export const initGuard: CanActivateFn = async (route: ActivatedRouteSnapshot) =>
  */
 export function resetLicenseCache(): void {
   licenseVerified = false;
+  setupCompleteVerified = false;
+}
+
+/** Force the setup-complete check to run again (after marking setup complete/incomplete by hand). */
+export function resetSetupCache(): void {
   setupCompleteVerified = false;
 }

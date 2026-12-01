@@ -149,15 +149,19 @@ pub struct Property {
     /// general.env key that holds the server's value.
     pub env_key: Option<&'static str>,
     pub store: Store,
+    /// puru_config key in auth holding the value — where a native install
+    /// keeps it (native general.env is regenerated from nucleus.toml and
+    /// carries none of these keys).
+    pub auth_key: Option<&'static str>,
 }
 
 pub const PROPERTIES: &[Property] = &[
-    Property { label: "Server IP", firebase_field: "serverIp", env_key: Some("puru.server.ip"), store: Store::ServerIp },
-    Property { label: "Data folder", firebase_field: "dataLocation", env_key: None, store: Store::DataPath },
-    Property { label: "Deployment", firebase_field: "deployment_mode", env_key: None, store: Store::None },
-    Property { label: "Hospital name", firebase_field: "name", env_key: Some("puru.hospital.name.en"), store: Store::None },
-    Property { label: "Registration no.", firebase_field: "registrationNo", env_key: Some("puru.hospital.reg.no"), store: Store::None },
-    Property { label: "Logo URL", firebase_field: "logoUrl", env_key: Some("hospital.logo.url"), store: Store::None },
+    Property { label: "Server IP", firebase_field: "serverIp", env_key: Some("puru.server.ip"), store: Store::ServerIp, auth_key: Some("puru.server.ip") },
+    Property { label: "Data folder", firebase_field: "dataLocation", env_key: None, store: Store::DataPath, auth_key: None },
+    Property { label: "Deployment", firebase_field: "deployment_mode", env_key: None, store: Store::None, auth_key: None },
+    Property { label: "Hospital name", firebase_field: "name", env_key: Some("puru.hospital.name.en"), store: Store::None, auth_key: Some("hospital.name.en") },
+    Property { label: "Registration no.", firebase_field: "registrationNo", env_key: Some("puru.hospital.reg.no"), store: Store::None, auth_key: Some("hospital.reg.no") },
+    Property { label: "Logo URL", firebase_field: "logoUrl", env_key: Some("hospital.logo.url"), store: Store::None, auth_key: Some("hospital.logo.url") },
 ];
 
 impl Property {

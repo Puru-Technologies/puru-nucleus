@@ -240,6 +240,14 @@ pub(crate) fn is_running(config: &NucleusConfig, service: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// True when the service's PID file names a process that is no longer alive —
+/// we launched it and it has since exited (crashed on boot, bad config, …).
+/// False when there's no PID file (never launched by us), so callers that
+/// wait on a service keep waiting rather than bail on a service still starting.
+pub(crate) fn has_exited(config: &NucleusConfig, service: &str) -> bool {
+    matches!(read_pid(config, service), Some(pid) if !is_process_alive(pid))
+}
+
 /// Poll a TCP port on 127.0.0.1 until nothing answers (= port is free for
 /// `bind`), giving up after `max_secs`. Used to gate `start_service` so we
 /// don't spawn a JVM that's just going to die with "Port X already in use"
@@ -280,6 +288,11 @@ pub(crate) async fn wait_for_ready(service: &str, max_secs: u64) -> bool {
         Err(_) => return false,
     };
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(max_secs);
+    // A JVM that died on boot will never answer — stop waiting once its process
+    // is gone instead of sitting out the full timeout. Needs a few consecutive
+    // "exited" polls so one flaky `tasklist` call can't end the wait early.
+    let config = crate::config::load_config().ok();
+    let mut exited_polls = 0u32;
     loop {
         let (_reachable, up, _ms) = probe_url(&client, &url).await;
         if up == Some(true) {
@@ -287,6 +300,17 @@ pub(crate) async fn wait_for_ready(service: &str, max_secs: u64) -> bool {
         }
         if tokio::time::Instant::now() >= deadline {
             return false;
+        }
+        if let Some(cfg) = &config {
+            if has_exited(cfg, service) {
+                exited_polls += 1;
+                if exited_polls >= 3 {
+                    tracing::warn!("{} process exited before becoming ready — not waiting further", service);
+                    return false;
+                }
+            } else {
+                exited_polls = 0;
+            }
         }
         tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
     }

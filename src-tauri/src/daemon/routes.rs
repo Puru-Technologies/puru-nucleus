@@ -631,6 +631,37 @@ pub async fn setup_pull_jars() -> Result<Json<serde_json::Value>, (StatusCode, S
 pub async fn setup_start_native_services() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     to_value_json(crate::commands::sync_native_services(None).await)
 }
+/// POST /api/setup/mark-complete — set nucleus.toml `setup_completed`.
+pub async fn mark_setup_completed() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    ok_json(crate::commands::mark_setup_completed().await)
+}
+/// POST /api/setup/mark-incomplete — clear nucleus.toml `setup_completed`.
+pub async fn mark_setup_incomplete() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    ok_json(crate::commands::mark_setup_incomplete().await)
+}
+
+/// GET /api/sync/cloud — this server's settings vs the hospital's cloud record.
+pub async fn sync_cloud_compare() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    to_value_json(crate::cloud_sync::compare().await)
+}
+
+#[derive(Deserialize)]
+pub struct SyncApplyRequest {
+    pub field: String,
+    /// "to_local" (cloud → server) or "to_cloud" (server → cloud)
+    pub direction: String,
+}
+
+/// POST /api/sync/cloud/apply — copy one property across. Returns {message}.
+pub async fn sync_cloud_apply(
+    Json(req): Json<SyncApplyRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::cloud_sync::apply(&req.field, &req.direction)
+        .await
+        .map(|message| Json(serde_json::json!({ "message": message })))
+        .map_err(internal_err)
+}
+
 pub async fn setup_init_auth() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     ok_json(crate::commands::setup_init_auth().await)
 }
